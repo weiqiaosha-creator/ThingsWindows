@@ -731,7 +731,9 @@ class Things:
     def get_tags(self) -> list[dict]:
         """
         获取所有标签及其任务数量。
-        返回 [{"tag": "xxx", "count": 5}, ...] 按数量倒序。
+        返回 [{"uuid": "...", "tag": "xxx", "count": 5}, ...] 按数量倒序。
+        v2.5.30: 返回全部 Tag4 实体 (含尚未被任务使用的标签, 供标签管理界面),
+                 并带上 uuid 供重命名/删除使用。
         注: 排除 trashed 的任务 (trash 里的标签不算)。
         """
         self._maybe_refresh()
@@ -744,7 +746,168 @@ class Things:
                 continue
             for tag in (t.get("tags") or []):
                 counter[tag] += 1
-        return [{"tag": k, "count": v} for k, v in counter.most_common()]
+
+        # name -> uuid (同名标签只保留一个, 避免列表重复)
+        name2uuid: dict[str, str] = {}
+        for u, name in self._tag_map.items():
+            name2uuid.setdefault(name, u)
+
+        rows = []
+        for name, u in name2uuid.items():
+            rows.append({"uuid": u, "tag": name, "count": counter.get(name, 0)})
+        # 兼容旧数据: 任务里出现但 Tag4 实体没扫到的标签名 (无 uuid, 只能删除引用)
+        known = set(name2uuid)
+        for name, cnt in counter.items():
+            if name not in known:
+                rows.append({"uuid": "", "tag": name, "count": cnt})
+
+        rows.sort(key=lambda r: (-r["count"], r["tag"]))
+        return rows
+
+    # ---------- 标签管理 (v2.5.30) ----------
+
+    def _resolve_tag_uuid(self, key: str) -> str:
+        """标签名或 Tag4 UUID → Tag4 UUID (均为云端实体 ID)。"""
+        key = str(key or "").strip()
+        if not key:
+            raise ValueError("需要标签名或 UUID")
+        if key in self._tag_map:
+            return key
+        for u, n in self._tag_map.items():
+            if n == key:
+                return u
+        # 可能是手机端刚建的标签 → 刷新后重试一次
+        self._maybe_refresh()
+        if self._tasks is None:
+            self.sync()
+        if key in self._tag_map:
+            return key
+        for u, n in self._tag_map.items():
+            if n == key:
+                return u
+        raise ValueError("标签不存在")
+
+    def create_tag(self, name: str) -> dict:
+        """新建标签实体 (Tag4)。"""
+        name = str(name or "").strip()
+        if not name:
+            raise ValueError("标签名不能为空")
+        self._maybe_refresh()
+        if self._tasks is None:
+            self.sync()
+        if name in set(self._tag_map.values()):
+            raise ValueError("标签已存在")
+
+        now_ts = _things_now()
+        u = new_uuid()
+        item = {
+            "uuid": u, "e": KIND_TAG, "t": ACTION_CREATED,
+            "p": {"tt": name, "ix": 0, "pn": [], "sh": None,
+                  "xx": {"sn": {}, "_t": "oo"},
+                  "cd": now_ts, "md": now_ts},
+        }
+        head = self.client.get_history_head(self.history_key)
+        ancestor = head.get("latest-server-index", 0)
+        self._head_index = self.client.commit(self.history_key, [item], ancestor)
+        self._tag_map[u] = name
+        return {"uuid": u, "tag": name}
+
+    def rename_tag(self, key: str, new_name: str) -> dict:
+        """重命名标签实体 (tag 只存 UUID, 改名字不影响任务引用)。"""
+        u = self._resolve_tag_uuid(key)
+        new_name = str(new_name or "").strip()
+        if not new_name:
+            raise ValueError("标签名不能为空")
+        old_name = self._tag_map.get(u, "")
+        if new_name == old_name:
+            return {"uuid": u, "tag": old_name, "old": old_name, "changed": False}
+        if new_name in set(self._tag_map.values()):
+            raise ValueError("已存在同名标签")
+
+        now_ts = _things_now()
+        item = {"uuid": u, "e": KIND_TAG, "t": ACTION_MODIFIED,
+                "p": {"tt": new_name, "md": now_ts}}
+        head = self.client.get_history_head(self.history_key)
+        ancestor = head.get("latest-server-index", 0)
+        self._head_index = self.client.commit(self.history_key, [item], ancestor)
+
+        self._tag_map[u] = new_name
+        for t in (self._tasks or []):
+            tags = t.get("tags") or []
+            if old_name and old_name in tags:
+                t["tags"] = [new_name if x == old_name else x for x in tags]
+        return {"uuid": u, "tag": new_name, "old": old_name, "changed": True}
+
+    def delete_tag(self, key: str) -> dict:
+        """
+        删除标签实体, 并同步把引用该标签的任务 tg 一并清理 (官方客户端行为)。
+        删除记录同时写两种官方格式:
+          1) Tag4 本身 t=2 (ItemActionDeleted)
+          2) Tombstone2 {dloid, dld}
+        """
+        try:
+            u = self._resolve_tag_uuid(key)
+            legacy = False
+        except ValueError:
+            # 旧数据兜底: tg 里直接存中文名 (没有对应 Tag4 实体), 只清理任务引用
+            u = str(key or "").strip()
+            if not u:
+                raise ValueError("标签不存在")
+            legacy = True
+        old_name = self._tag_map.get(u, "" if not legacy else u)
+        now_ts = _things_now()
+
+        # 扫描云端原始 items, 找出所有引用该标签的任务
+        raw, _ = self.client.sync_history_items(self.history_key, 0)
+        task_state: dict[str, tuple[str, dict]] = {}
+        for item in raw:
+            kind = item.get("e", "")
+            if not (kind.startswith("Task") or kind in (KIND_TASK6, KIND_TASK7)):
+                continue
+            tu = item.get("uuid", "")
+            if not tu:
+                continue
+            payload = item.get("p") or {}
+            if not isinstance(payload, dict):
+                payload = {}
+            action = item.get("t", -1)
+            if action == 2:
+                task_state.pop(tu, None)
+            elif action == ACTION_CREATED or tu not in task_state:
+                task_state[tu] = (kind, dict(payload))
+            elif action == ACTION_MODIFIED and tu in task_state:
+                task_state[tu][1].update(payload)
+
+        items = []
+        stripped = 0
+        for tu, (kind, p) in task_state.items():
+            tg = p.get("tg")
+            if isinstance(tg, list) and u in tg:
+                items.append({
+                    "uuid": tu, "e": kind, "t": ACTION_MODIFIED,
+                    "p": {"tg": [x for x in tg if x != u], "md": now_ts},
+                })
+                stripped += 1
+
+        if not legacy:
+            items.append({"uuid": u, "e": KIND_TAG, "t": 2, "p": {"md": now_ts}})
+            items.append({
+                "uuid": new_uuid(), "e": KIND_TOMBSTONE, "t": ACTION_CREATED,
+                "p": {"dloid": u, "dld": now_ts},
+            })
+        elif not items:
+            raise ValueError("标签不存在")
+
+        head = self.client.get_history_head(self.history_key)
+        ancestor = head.get("latest-server-index", 0)
+        self._head_index = self.client.commit(self.history_key, items, ancestor)
+
+        self._tag_map.pop(u, None)
+        for t in (self._tasks or []):
+            tags = t.get("tags") or []
+            if old_name and old_name in tags:
+                t["tags"] = [x for x in tags if x != old_name]
+        return {"uuid": u, "tag": old_name, "stripped": stripped}
 
 
 # ============================================================
@@ -809,6 +972,20 @@ def _rebuild_state(items: list[dict], *, tag_map_out: dict | None = None) -> lis
     # 用 state 累积 Tag4/Area3 的最新 payload (支持 modified 覆盖)
     meta_state: dict[str, tuple[str, dict]] = {}  # uuid -> (kind, latest_payload)
 
+    # v2.5.30: 先收集删除标记 — 标签/区域删除后不能再出现在映射里。
+    # 官方两种删法都认: 实体本身 t=2 (ItemActionDeleted) + Tombstone2 记录 (dloid)。
+    deleted_uuids: set[str] = set()
+    for item in items:
+        try:
+            if item.get("t", -1) == 2:
+                deleted_uuids.add(item.get("uuid", ""))
+            elif item.get("e") == KIND_TOMBSTONE:
+                p = item.get("p") or {}
+                if isinstance(p, dict) and p.get("dloid"):
+                    deleted_uuids.add(str(p["dloid"]))
+        except Exception:
+            continue
+
     for item in items:
         try:
             uuid = item["uuid"]
@@ -817,6 +994,8 @@ def _rebuild_state(items: list[dict], *, tag_map_out: dict | None = None) -> lis
             payload = item.get("p", {})
             if not isinstance(payload, dict):
                 payload = {}
+            if uuid in deleted_uuids:
+                continue
 
             if kind == KIND_TAG or kind == KIND_AREA:
                 if action == ACTION_CREATED or uuid not in meta_state:
@@ -844,6 +1023,8 @@ def _rebuild_state(items: list[dict], *, tag_map_out: dict | None = None) -> lis
             area_map[uuid] = name
 
     if tag_map_out is not None:
+        # v2.5.30: 先清空 — 已删除的标签必须从映射里消失 (之前只增不减会残留)
+        tag_map_out.clear()
         tag_map_out.update(tag_map)
 
     _log.debug(f"[rebuild] tag_map={len(tag_map)} area_map={len(area_map)}")
@@ -969,6 +1150,18 @@ def _format_task_full(raw: dict, *, tag_map: dict[str, str] | None = None,
             return [v]
         return []
 
+    def _tag_names(v):
+        """tg UUID → 中文名; 已删除的 Tag4 (不在映射里) 直接忽略, 旧数据中文名原样保留。"""
+        names = []
+        for u in _safe_list(v):
+            if u in tag_map:
+                names.append(tag_map[u])
+            elif validate_uuid(u):
+                continue
+            else:
+                names.append(u)
+        return names
+
     ss = _safe_int(p.get("ss"), SS_PENDING)
     tr = _safe_bool(p.get("tr"), False)
     tp = _safe_int(p.get("tp"), 0)
@@ -998,7 +1191,7 @@ def _format_task_full(raw: dict, *, tag_map: dict[str, str] | None = None,
         "deadline_date": _ts_to_date(p.get("dd") or p.get("dl")),
         "completion_date": _ts_to_date(p.get("sp") or p.get("comd")),
         # tags: Task6.tg 存的是 Tag4 UUID 列表 → 翻译成中文名
-        "tags": [tag_map.get(u, u) for u in _safe_list(p.get("tg"))],
+        "tags": _tag_names(p.get("tg")),
         "project_uuid": p.get("pr"),
         "area_uuid": p.get("ar"),
         "heading_uuid": p.get("hd"),

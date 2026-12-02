@@ -199,9 +199,12 @@
           :class="{active: currentList === 'completed'}">
           <span>📜</span><span>已完成</span>
         </a>
-        <!-- 🏷️ 标签分组 -->
-        <div v-if="tags.length" class="my-3 border-t border-gray-100"></div>
-        <div v-if="tags.length" class="px-3 py-1 text-[10px] uppercase text-gray-400 tracking-wider">🏷️ 标签筛选</div>
+        <!-- 🏷️ 标签分组 (v2.5.30: 支持新增/改名/删除) -->
+        <div class="my-3 border-t border-gray-100"></div>
+        <div class="px-3 py-1 flex items-center justify-between">
+          <span class="text-[10px] uppercase text-gray-400 tracking-wider">🏷️ 标签筛选</span>
+          <button @click="openTagMgr" class="text-[10px] text-blue-600 hover:text-blue-700">＋ 管理</button>
+        </div>
         <a v-for="tg in tags" :key="tg.tag"
           @click="switchTag(tg.tag)"
           class="sidebar-item flex items-center justify-between px-3 py-1.5 rounded-lg text-xs cursor-pointer text-gray-600"
@@ -519,8 +522,12 @@
               <input type="date" v-model="newForm.customDate"
                 class="flex-1 px-3 py-2 border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500 text-sm">
             </div>
-            <input v-model="newForm.tags" placeholder="标签 (点选下方已有标签, 或直接输入)"
-              class="w-full px-3 py-2 border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500">
+            <div class="flex gap-2">
+              <input v-model="newForm.tags" placeholder="标签 (点选下方已有标签, 或直接输入)"
+                class="flex-1 px-3 py-2 border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500">
+              <button type="button" @click="openTagMgr"
+                class="px-3 py-2 rounded-lg border border-gray-200 text-xs text-gray-600 hover:bg-gray-50 shrink-0">管理标签</button>
+            </div>
             <!-- v2.5.21: 已有标签点选 -->
             <div v-if="tags.length" class="flex flex-wrap gap-1">
               <button type="button" v-for="tg in tags" :key="tg.tag" @click="toggleNewTag(tg.tag)"
@@ -544,6 +551,53 @@
               </button>
             </div>
           </form>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+
+  <!-- 标签管理弹窗 (v2.5.30) -->
+  <Teleport to="body">
+    <Transition name="fade">
+      <div v-if="showTagMgr" class="fixed inset-0 bg-black/40 flex items-center justify-center z-[60]" @click.self="showTagMgr=false">
+        <div class="bg-white rounded-2xl shadow-2xl w-[440px] p-6 max-h-[80vh] flex flex-col">
+          <div class="flex items-center justify-between mb-4">
+            <h3 class="text-lg font-semibold">🏷️ 管理标签</h3>
+            <button @click="showTagMgr=false" class="text-gray-400 hover:text-gray-600">✕</button>
+          </div>
+          <!-- 新建 -->
+          <div class="flex gap-2 mb-4">
+            <input v-model="newTagName" placeholder="新标签名称" @keyup.enter="createTag"
+              class="flex-1 px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-blue-500">
+            <button @click="createTag" :disabled="tagMgring || !newTagName.trim()"
+              class="px-4 py-2 text-sm rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50">
+              {{ tagMgring ? '处理中...' : '添加' }}
+            </button>
+          </div>
+          <!-- 列表 -->
+          <div class="flex-1 overflow-y-auto -mx-1 px-1 divide-y divide-gray-50">
+            <div v-for="tg in tags" :key="tg.uuid || tg.tag" class="flex items-center gap-2 py-2">
+              <template v-if="editingTagUuid === tg.uuid && tg.uuid">
+                <input v-model="editingTagName" @keyup.enter="saveTagRename(tg)"
+                  class="flex-1 px-2 py-1 text-sm border border-blue-300 rounded focus:outline-none focus:border-blue-500">
+                <button @click="saveTagRename(tg)" :disabled="tagMgring" class="text-xs text-blue-600 hover:underline">保存</button>
+                <button @click="editingTagUuid=''" class="text-xs text-gray-400 hover:text-gray-600">取消</button>
+              </template>
+              <template v-else-if="deletingTagUuid === (tg.uuid || tg.tag)">
+                <span class="flex-1 text-sm text-red-500 truncate">删除「{{ tg.tag }}」？</span>
+                <button @click="deleteTag(tg)" :disabled="tagMgring" class="text-xs text-white bg-red-500 hover:bg-red-600 px-2 py-1 rounded">确认</button>
+                <button @click="deletingTagUuid=''" class="text-xs text-gray-400 hover:text-gray-600">取消</button>
+              </template>
+              <template v-else>
+                <span class="flex-1 text-sm text-gray-700 truncate">🏷️ {{ tg.tag }}</span>
+                <span class="text-[10px] text-gray-400 w-8 text-right">{{ tg.count }}</span>
+                <button v-if="tg.uuid" @click="startTagRename(tg)" class="text-xs text-gray-400 hover:text-blue-600">改名</button>
+                <button @click="askDeleteTag(tg)" class="text-xs text-gray-400 hover:text-red-500">删除</button>
+              </template>
+            </div>
+            <div v-if="!tags.length" class="text-xs text-gray-400 text-center py-6">还没有标签, 在上方输入名称创建</div>
+          </div>
+          <div class="text-[10px] text-gray-300 pt-3 mt-2 border-t border-gray-50">标签与手机端实时同步；删除标签会自动移除所有任务上的该标签。</div>
         </div>
       </div>
     </Transition>
@@ -916,6 +970,75 @@ createApp({
       newForm.value.tags = cur.join(', ');
     }
     function newTagActive(name) { return parseTagStr(newForm.value.tags).includes(name); }
+
+    // v2.5.30: 标签管理 (新增 / 重命名 / 删除)
+    const showTagMgr = ref(false);
+    const newTagName = ref('');
+    const tagMgring = ref(false);
+    const editingTagUuid = ref('');
+    const editingTagName = ref('');
+    const deletingTagUuid = ref('');
+    function openTagMgr() {
+      showTagMgr.value = true;
+      editingTagUuid.value = '';
+      deletingTagUuid.value = '';
+      fetchTags();
+    }
+    async function createTag() {
+      const name = newTagName.value.trim();
+      if (!name || tagMgring.value) return;
+      tagMgring.value = true;
+      const res = await API('/api/tags/create', { method: 'POST', body: JSON.stringify({ name }) });
+      tagMgring.value = false;
+      if (res.ok) {
+        newTagName.value = '';
+        await fetchTags();
+        showToast({ ok: true, msg: '✅ 已添加标签' });
+      } else {
+        showToast({ ok: false, msg: res.error || '添加失败' });
+      }
+    }
+    function startTagRename(tg) {
+      editingTagUuid.value = tg.uuid;
+      editingTagName.value = tg.tag;
+      deletingTagUuid.value = '';
+    }
+    async function saveTagRename(tg) {
+      const name = editingTagName.value.trim();
+      if (!name || tagMgring.value) return;
+      if (name === tg.tag) { editingTagUuid.value = ''; return; }
+      tagMgring.value = true;
+      const res = await API('/api/tags/rename', { method: 'POST', body: JSON.stringify({ uuid: tg.uuid, new_name: name }) });
+      tagMgring.value = false;
+      if (res.ok) {
+        editingTagUuid.value = '';
+        if (activeTag.value === tg.tag) activeTag.value = name;
+        await fetchTags();
+        fetchTasks();
+        showToast({ ok: true, msg: '✅ 标签已重命名' });
+      } else {
+        showToast({ ok: false, msg: res.error || '重命名失败' });
+      }
+    }
+    function askDeleteTag(tg) {
+      deletingTagUuid.value = tg.uuid || tg.tag;
+      editingTagUuid.value = '';
+    }
+    async function deleteTag(tg) {
+      if (tagMgring.value) return;
+      tagMgring.value = true;
+      const res = await API('/api/tags/delete', { method: 'POST', body: JSON.stringify({ uuid: tg.uuid || '', name: tg.tag }) });
+      tagMgring.value = false;
+      if (res.ok) {
+        deletingTagUuid.value = '';
+        if (activeTag.value === tg.tag) switchTag(null);
+        await fetchTags();
+        fetchTasks();
+        showToast({ ok: true, msg: `✅ 已删除标签${res.stripped ? ` (同步清理 ${res.stripped} 个任务)` : ''}` });
+      } else {
+        showToast({ ok: false, msg: res.error || '删除失败' });
+      }
+    }
 
     // v2.5.8: 状态 popover (圆圈点击弹出 3 选 1)
     const statusPopoverUuid = ref(null);
@@ -1336,6 +1459,9 @@ createApp({
       openLicenseModal, copyMachineCode, activateLicense, revokeLicense,
       // 置顶 & 标签
       pinnedUuids, togglePin, isPinned, displayTasks, tags, activeTag, switchTag,
+      // v2.5.30 标签管理
+      showTagMgr, newTagName, tagMgring, editingTagUuid, editingTagName, deletingTagUuid,
+      openTagMgr, createTag, startTagRename, saveTagRename, askDeleteTag, deleteTag,
       // v2.5.7/v2.5.8 详情面板 + 状态编辑
       tagInput, tagFocusVal, ttFocusVal, ntFocusVal, ttTyped, ntTyped, ddInput, quickModify, clearDeadline, quickModifyStatus,
       cdInput, saveCreated, sortByDate, reordering, whenActive, toggleNewTag, newTagActive,

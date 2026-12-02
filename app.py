@@ -21,8 +21,8 @@ from urllib.parse import urlparse, parse_qs
 # ============================================================
 # 🔖 版本号 — 只改这里, 保持三处一致
 # ============================================================
-VERSION = "2.5.29"           # 内部版本 (精确到 patch)
-DISPLAY_VERSION = "2.5"      # 用户可见 (只保留前两位, 比如 "2.5" 版) — v2.5.29: 标题/备注输入失效时当场警告(@input检测), 同步双向验证通过
+VERSION = "2.5.30"           # 内部版本 (精确到 patch)
+DISPLAY_VERSION = "2.5"      # 用户可见 (只保留前两位, 比如 "2.5" 版) — v2.5.30: 标签支持新增/重命名/删除(云端 Tag4 + Tombstone2), 全部标签纳入管理列表
 APP_NAME = "Things Windows"
 
 import auth_store  # noqa: E402  — 安全凭证存储 (DPAPI + 设备指纹 + 2FA)
@@ -596,6 +596,35 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as e:
                     self._send_error(str(e))
 
+            elif path == "/api/tags/create":
+                # v2.5.30: 新建标签实体 (Tag4), 云端 + 手机端同步可见
+                t = _get_things()
+                try:
+                    self._send_json({"ok": True, **t.create_tag(body.get("name", ""))})
+                except ValueError as e:
+                    self._send_error(str(e))
+
+            elif path == "/api/tags/rename":
+                # v2.5.30: 重命名标签 (任务引用不受影响, 只改标签实体名字)
+                t = _get_things()
+                try:
+                    self._send_json({"ok": True, **t.rename_tag(
+                        body.get("uuid") or body.get("name", ""),
+                        body.get("new_name", ""),
+                    )})
+                except ValueError as e:
+                    self._send_error(str(e))
+
+            elif path == "/api/tags/delete":
+                # v2.5.30: 删除标签 + 清理所有任务对它的引用
+                t = _get_things()
+                try:
+                    self._send_json({"ok": True, **t.delete_tag(
+                        body.get("uuid") or body.get("name", ""),
+                    )})
+                except ValueError as e:
+                    self._send_error(str(e))
+
             elif path == "/api/reorder":
                 # v2.5.15: 按前端给定顺序重写 ix 排序位 (PC + 手机端同步生效)
                 t = _get_things()
@@ -758,25 +787,6 @@ def trash_tasks_batch(things: Things, uuids: list[str]) -> int:
 # v2.5.7: 通用任务字段修改 (标题/备注/标签/效期)
 # ============================================================
 
-def _get_reverse_tag_map(things) -> dict[str, str]:
-    """
-    扫描 Things Cloud 原始条目, 构建 {中文名: Tag4 uuid} 反向映射。
-    用于前端传入中文名 → 后端转 UUID 写回 Task6.tg。
-    """
-    try:
-        raw, _ = things.client.sync_history_items(things.history_key, 0)
-        rev = {}
-        for item in raw:
-            if item.get("e") == "Tag4":
-                p = item.get("p", {})
-                name = p.get("tt") or p.get("ti") or ""
-                if name:
-                    rev[name] = item["uuid"]
-        return rev
-    except Exception:
-        return {}
-
-
 def modify_task_fields(things: Things, uuid: str, fields: dict) -> dict:
     """
     通用 Task6 字段修改。fields 可包含:
@@ -833,25 +843,17 @@ def modify_task_fields(things: Things, uuid: str, fields: dict) -> dict:
         p["nt"] = notes_to_cloud(val)
         changed.append("notes")
 
-    # 标签 (中文名列表 → UUID 列表)
+    # 标签 (中文名列表 → UUID 列表; 不存在的标签自动创建 Tag4, 与新建任务一致)
+    extra_items: list = []
     if "tg" in fields:
         names = fields["tg"] or []
-        rev = _get_reverse_tag_map(things)
-        uuid_list = []
-        not_found = []
-        for name in names:
-            name = (name or "").strip()
-            if not name:
-                continue
-            if name in rev:
-                uuid_list.append(rev[name])
-            else:
-                not_found.append(name)
+        things._maybe_refresh()
+        if things._tasks is None:
+            things.sync()
+        uuid_list, tag_items = things._ensure_tag_uuids(names)
+        extra_items.extend(tag_items)
         p["tg"] = uuid_list
         changed.append("tags")
-        # 未知标签不阻塞, 但记日志
-        if not_found:
-            print(f"[modify] 未匹配到 Tag4: {not_found}")
 
     # 效期
     if "dd" in fields:
@@ -884,7 +886,8 @@ def modify_task_fields(things: Things, uuid: str, fields: dict) -> dict:
         return {"ok": True, "changed": []}
 
     item = {"uuid": uuid, "e": "Task6", "t": 1, "p": p}
-    new_head = things.client.commit(things.history_key, [item], ancestor)
+    # v2.5.30: 新建的标签实体 (Tag4) 必须和任务修改同一次 commit 提交
+    new_head = things.client.commit(things.history_key, extra_items + [item], ancestor)
     things._head_index = new_head
 
     # 即时更新本地缓存
@@ -895,15 +898,8 @@ def modify_task_fields(things: Things, uuid: str, fields: dict) -> dict:
         if "nt" in p:
             t["notes"] = p.get("nt", "")
         if "tg" in p:
-            # 反向还原: UUID→中文名
-            raw2, _ = things.client.sync_history_items(things.history_key, 0)
-            tag_map = {}
-            for it in raw2:
-                if it.get("e") == "Tag4":
-                    name = (it.get("p") or {}).get("tt") or ""
-                    if name:
-                        tag_map[it["uuid"]] = name
-            t["tags"] = [tag_map.get(u, u) for u in p["tg"]]
+            # 反向还原: UUID→中文名 (含本次刚创建的标签, _ensure_tag_uuids 已写入 _tag_map)
+            t["tags"] = [things._tag_map.get(u, u) for u in p["tg"]]
         if "dd" in p:
             if p["dd"]:
                 t["deadline_ms"] = p["dd"]
